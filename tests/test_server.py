@@ -141,6 +141,12 @@ class FakeDialect:
         self.find_columns_calls: list[dict] = []
         self.index_calls: list[str] = []
         self.sequences_behind_only = None
+        self.query_error_description = ""
+        self.described_errors: list[tuple] = []
+
+    async def describe_query_error(self, conn, sql, error):
+        self.described_errors.append((conn, conn.closed, sql, error))
+        return self.query_error_description
 
     async def connect(self, dsn, *, read_only):
         self.connected_read_only = read_only
@@ -519,6 +525,206 @@ async def test_read_query_decode_error_passes_through(cfg_path, monkeypatch):
         await h.execute_read_query("prod", "SELECT d FROM far_future")
     assert str(error.value) == message
     assert dialect.conn.closed is True
+
+
+# ---- a failed read query says what the dialect can add ------------------------
+
+
+async def test_failed_read_query_carries_what_the_dialect_adds(cfg_path, monkeypatch):
+    """A bare driver message costs a second call to find where the statement is wrong."""
+    dialect = FakeDialect()
+    failure = RuntimeError("column c.company_name does not exist")
+
+    async def failing_execute(conn, sql, params=None, timeout_ms=None):
+        raise failure
+
+    dialect.execute = failing_execute
+    dialect.query_error_description = (
+        "LINE 1: SELECT c.company_name FROM companies c\n               ^"
+    )
+    _patch_dialect(monkeypatch, dialect)
+    h = Handlers(cfg_path)
+
+    with pytest.raises(ValueError) as error:
+        await h.execute_read_query("prod", "SELECT c.company_name FROM companies c")
+
+    assert str(error.value) == (
+        "column c.company_name does not exist\n"
+        "LINE 1: SELECT c.company_name FROM companies c\n               ^"
+    )
+    assert error.value.__cause__ is failure
+    # Asked on the connection the statement failed on, while it was still open.
+    assert dialect.described_errors == [
+        (dialect.conn, False, "SELECT c.company_name FROM companies c", failure)
+    ]
+    assert dialect.conn.closed is True
+
+
+async def test_failed_read_query_the_dialect_adds_nothing_to_is_raised_as_it_is(
+    cfg_path, monkeypatch
+):
+    dialect = FakeDialect()
+    failure = RuntimeError("division by zero")
+
+    async def failing_execute(conn, sql, params=None, timeout_ms=None):
+        raise failure
+
+    dialect.execute = failing_execute
+    _patch_dialect(monkeypatch, dialect)
+    h = Handlers(cfg_path)
+
+    with pytest.raises(RuntimeError) as error:
+        await h.execute_read_query("prod", "SELECT 1/0")
+
+    assert error.value is failure
+    assert dialect.conn.closed is True
+
+
+# ---- max_value_chars: long values are cut, and the answer says how many --------
+
+
+async def test_read_query_cuts_values_longer_than_the_cap(cfg_path, monkeypatch):
+    """Two rows of a wide table must not fill the context with columns nobody asked for."""
+    rows = [
+        {"id": 1, "body": "abcdefghij", "tags": ["short", "x" * 9], "note": None},
+        {"id": 2, "body": "abcde", "tags": ["a"], "note": "abcdef"},
+    ]
+    dialect = FakeDialect(exec_result={"columns": ["id", "body", "tags", "note"], "rows": rows})
+    _patch_dialect(monkeypatch, dialect)
+    h = Handlers(cfg_path)
+
+    result = await h.execute_read_query("prod", "SELECT * FROM posts", max_value_chars=5)
+
+    assert result == {
+        "columns": ["id", "body", "tags", "note"],
+        "rows": [
+            {
+                "id": 1,
+                "body": "abcde…[+5 chars]",
+                "tags": ["short", "xxxxx…[+4 chars]"],
+                "note": None,
+            },
+            {"id": 2, "body": "abcde", "tags": ["a"], "note": "abcde…[+1 chars]"},
+        ],
+        "values_cut": 3,
+    }
+
+
+async def test_read_query_without_a_cap_returns_values_whole(cfg_path, monkeypatch):
+    rows = [{"body": "x" * 5000}]
+    dialect = FakeDialect(exec_result={"columns": ["body"], "rows": rows})
+    _patch_dialect(monkeypatch, dialect)
+    h = Handlers(cfg_path)
+
+    result = await h.execute_read_query("prod", "SELECT body FROM posts")
+
+    assert result == {"columns": ["body"], "rows": [{"body": "x" * 5000}]}
+
+
+async def test_read_query_with_a_cap_and_nothing_to_cut_reports_zero(cfg_path, monkeypatch):
+    dialect = FakeDialect(exec_result={"columns": ["id"], "rows": [{"id": "1"}]})
+    _patch_dialect(monkeypatch, dialect)
+    h = Handlers(cfg_path)
+
+    result = await h.execute_read_query("prod", "SELECT id FROM posts", max_value_chars=1)
+
+    assert result == {"columns": ["id"], "rows": [{"id": "1"}], "values_cut": 0}
+
+
+async def test_read_query_with_no_columns_and_a_cap_keeps_the_read_shape(cfg_path, monkeypatch):
+    dialect = FakeDialect(exec_result={"rows_affected": 2})
+    _patch_dialect(monkeypatch, dialect)
+    h = Handlers(cfg_path)
+
+    result = await h.execute_read_query("prod", "SELECT FROM users", max_value_chars=5)
+
+    assert result == {"columns": [], "rows": [{}, {}]}
+
+
+@pytest.mark.parametrize("cap", [0, -1])
+async def test_read_query_refuses_a_cap_below_one_before_connecting(cap, cfg_path, monkeypatch):
+    dialect = FakeDialect()
+    _patch_dialect(monkeypatch, dialect)
+    h = Handlers(cfg_path)
+
+    with pytest.raises(ValueError) as error:
+        await h.execute_read_query("prod", "SELECT 1", max_value_chars=cap)
+
+    assert str(error.value) == "max_value_chars must be a positive number of characters."
+    assert dialect.connected_read_only is None
+
+
+async def test_fetch_rows_cuts_values_longer_than_the_cap(cfg_path, monkeypatch):
+    dialect = FakeDialect(cursor_batches=[[{"body": "abcdefgh"}, {"body": "abc"}], []])
+    _patch_dialect(monkeypatch, dialect)
+    h = Handlers(cfg_path)
+    cursor_id = (await h.open_query_cursor("prod", "SELECT body FROM posts"))["cursor_id"]
+
+    batch = await h.fetch_rows(cursor_id, 2, max_value_chars=3)
+
+    assert batch == {
+        "rows": [{"body": "abc…[+5 chars]"}, {"body": "abc"}],
+        "values_cut": 1,
+        "row_count": 2,
+        "exhausted": False,
+        "cursor_closed": False,
+    }
+
+
+async def test_fetch_rows_asks_for_a_hundred_rows_when_no_count_is_given(cfg_path, monkeypatch):
+    dialect = FakeDialect(cursor_batches=[[{"id": n} for n in range(100)]])
+    _patch_dialect(monkeypatch, dialect)
+    h = Handlers(cfg_path)
+    cursor_id = (await h.open_query_cursor("prod", "SELECT id FROM posts"))["cursor_id"]
+
+    batch = await h.fetch_rows(cursor_id)
+
+    # A full batch of the default size means there may be more to read.
+    assert batch["row_count"] == 100
+    assert batch["exhausted"] is False
+
+
+async def test_fetch_rows_refuses_a_cap_below_one_and_reads_nothing(cfg_path, monkeypatch):
+    """A refused call must not use up rows the caller never saw."""
+    dialect = FakeDialect(cursor_batches=[[{"body": "abc"}]])
+    _patch_dialect(monkeypatch, dialect)
+    h = Handlers(cfg_path)
+    cursor_id = (await h.open_query_cursor("prod", "SELECT body FROM posts"))["cursor_id"]
+
+    with pytest.raises(ValueError) as error:
+        await h.fetch_rows(cursor_id, 1, max_value_chars=0)
+
+    assert str(error.value) == "max_value_chars must be a positive number of characters."
+    assert (await h.fetch_rows(cursor_id, 1))["rows"] == [{"body": "abc"}]
+
+
+@pytest.mark.parametrize(("arguments", "expected_cut"), [({"max_value_chars": 3}, 1), ({}, None)])
+async def test_values_cut_is_reported_in_meta_only_when_a_cap_is_given(
+    arguments, expected_cut, cfg_path, monkeypatch
+):
+    dialect = FakeDialect(
+        exec_result={"columns": ["body"], "rows": [{"body": "abcdefgh"}]},
+        cursor_batches=[[{"body": "abcdefgh"}]],
+    )
+    _patch_dialect(monkeypatch, dialect)
+    app = server.build_server(cfg_path)
+
+    read = await _call_over_the_wire(
+        app,
+        "execute_read_query",
+        {"database": "prod", "sql": "SELECT body FROM posts", **arguments},
+    )
+    opened = await _call_over_the_wire(
+        app, "open_query_cursor", {"database": "prod", "sql": "SELECT body FROM posts"}
+    )
+    cursor_id = _fenced_payload(opened.content[0])["cursor_id"]
+    fetched = await _call_over_the_wire(app, "fetch_rows", {"cursor_id": cursor_id, **arguments})
+
+    for result in (read, fetched):
+        payload = _fenced_payload(result.content[0])
+        assert payload["meta"].get("values_cut") == expected_cut
+        assert "values_cut" not in {key for key in payload if key != "meta"}
+        assert ("values_cut" in payload["meta"]) is (expected_cut is not None)
 
 
 # ---- the write gate ----------------------------------------------------------
@@ -2003,7 +2209,7 @@ _EXPECTED_DEFAULTS = {
     "check_sequences": {"behind_only": True},
     "doctor": {"offline": False},
     "dump_schema_faithful": {"output_dir": None},
-    "execute_read_query": {"params": None, "timeout_ms": None},
+    "execute_read_query": {"max_value_chars": None, "params": None, "timeout_ms": None},
     "execute_write_query": {
         "dry_run": True,
         "params": None,
@@ -2012,7 +2218,7 @@ _EXPECTED_DEFAULTS = {
         "user_consent": False,
     },
     "explain_query": {"analyze": False, "params": None},
-    "fetch_rows": {"n": 100},
+    "fetch_rows": {"max_value_chars": None, "n": 100},
     "find_columns": {"limit": None},
     "get_database_schema": {"format": "json", "output_dir": None},
     "get_table_schema": {"include_indexes": False},
@@ -2046,6 +2252,8 @@ _SHARED_PARAMETER_OPENINGS = [
     ("execute_read_query", "params", "Values bound to the $1, $2, ... placeholders"),
     ("execute_read_query", "timeout_ms", "Cancel the statement if it runs longer than"),
     ("fetch_rows", "cursor_id", "The cursor_id returned by open_query_cursor"),
+    ("execute_read_query", "max_value_chars", "Cut every string value longer than this many"),
+    ("fetch_rows", "max_value_chars", "Cut every string value longer than this many"),
     ("list_tables", "limit", "Return at most this many items"),
     ("get_database_schema", "output_dir", "Directory on the machine running this server"),
 ]

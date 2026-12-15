@@ -154,6 +154,13 @@ This document outlines the step-by-step roadmap to build the `db-conn-mcp` serve
 - [x] **Line separators escaped:** `guard.wrap` writes raw U+2028, U+2029 and U+0085 as their JSON escapes before the marker pass.
 - [x] **Tests:** one per bypass in `tests/test_guard.py`, plus "only the marker is rewritten" and "a clean non-ASCII payload is untouched".
 - [x] **Docs (Rule 7):** README, ARCHITECTURE, CHANGELOG (Breaking / Behaviour changes, Security).
+## Phase 6.15: Issue #91 — read-query ergonomics
+> Three costs seen in one session of read queries: whole kilobyte cells nobody asked for, and two errors that each needed a second call to act on.
+- [x] **`max_value_chars`** on `execute_read_query` and `fetch_rows`: every longer string value (inside arrays too) is cut and ends with `…[+<n> chars]`; `meta.values_cut` counts the cells cut. No cap by default.
+- [x] **Where the error is:** `Dialect.describe_query_error` (default: nothing). Postgres answers the statement line with a caret under the error position, for every error that carries one.
+- [x] **Unknown column (42703):** the tables are read from `FROM`/`JOIN` in the statement by a regular expression (Rule 1: no parser), each is resolved with `to_regclass` (so quoting, case and `search_path` apply as they did to the statement) and its columns read from `pg_attribute` on the connection the statement failed on; a hint line lists them, the closest five for a table wider than 12 columns. Only plain-identifier names are shown, because error text is outside the fence.
+- [x] **Tests:** handlers and tools in `tests/test_server.py`, the dialect in `tests/test_postgres.py`, a real server in `tests/test_postgres_live.py`.
+- [x] **Docs (Rule 7):** README, PRD, ARCHITECTURE, CHANGELOG.
 
 ## Phase 7: Future Dialects (Post-v1, Extensibility Payoff)
 > Not part of v1. Listed to prove the seam works — each is a single new file + one registry line, no changes above the dialect layer.

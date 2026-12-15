@@ -263,6 +263,8 @@ Every tool answers one JSON object, inside the banner described above, and its f
 | `truncated` | `true` when a limit the tool applies cut the answer short; `false` when the tool knows nothing was cut, with or without a limit; `null` when the tool cannot know or has nothing to cut. |
 | `elapsed_ms` | Whole milliseconds the call took. It differs between calls; the rest of a schema answer does not. |
 
+`execute_read_query` and `fetch_rows` add a sixth key, `values_cut`, only when the call passes `max_value_chars`: the number of cells that were cut to that length (`0` when none was).
+
 Six tools answer a list, and each keeps it under its own key beside `meta`:
 
 | Tool | List key | `row_count` counts |
@@ -367,7 +369,16 @@ Three cases that used to look like success now say what happened:
 - `get_object_definition` with no match raises `No view named 'x' was found in database 'prod'.` (the object type and names are the ones you passed).
 - `fetch_rows` with a `cursor_id` that is not open raises `Unknown cursor_id 'x' — it may have been fully read (a fetch that answers exhausted: true closes the cursor), expired (15 min idle limit) or already been closed.`
 
-`execute_read_query` has no row cap: every row comes back in one answer, so use `open_query_cursor` and `fetch_rows` for a large read. A `SELECT` with no columns (`SELECT FROM t`) answers `{"columns": [], "rows": [...]}` with one empty object per row, not `rows_affected`.
+A statement `execute_read_query` sends that Postgres rejects at a known place answers Postgres' message followed by the statement line and a caret under that place, as `psql` shows it. An unknown column also gets one `HINT:` line per table it was looked for in (three tables at most), listing that table's columns: all of them for a table of 12 columns or fewer, otherwise the five closest to the name you wrote. Column names that are not plain identifiers (letters, digits, `_`, `$`) are left out of the hint. The table is found by reading `FROM` and `JOIN` in your statement, so a comma-separated `FROM` list or a subquery alias gets the caret but no column hint.
+
+```
+column c.company_name does not exist
+LINE 1: select c.company_name from companies c
+               ^
+HINT:  Columns of companies: id, name, company_code, updated_at.
+```
+
+`execute_read_query` has no row cap: every row comes back in one answer, so use `open_query_cursor` and `fetch_rows` for a large read. To keep wide `text` or `jsonb` columns from filling the answer, pass `max_value_chars`: every string value longer than that is cut and ends with `…[+<n> chars]` (strings inside an array are cut one by one), and `meta.values_cut` counts the cells that were cut. A `SELECT` with no columns (`SELECT FROM t`) answers `{"columns": [], "rows": [...]}` with one empty object per row, not `rows_affected`.
 
 | Tool | Kind | Description |
 |------|------|-------------|
@@ -380,12 +391,12 @@ Three cases that used to look like success now say what happened:
 | `find_columns` | search | Find columns by name across all tables (fuzzy, case-insensitive). `limit` caps the number of rows for a broad pattern. |
 | `search_value` | search | Find **where** a value appears across tables (fuzzy); returns table/column hits + samples. Pass `tables=[…]` to scope it. |
 | `get_object_definition` | explore | Faithful SQL definition of a **view / function / trigger / sequence / index** by name (native `pg_get_*def`; overloads and all schemas returned). |
-| `execute_read_query` | execute | Run a single read-only statement (`SELECT`/`WITH`/…) inside a read-only transaction. Optional `params` (**real bind parameters** via `$1`/`$2` — no quoting pitfalls) and `timeout_ms`. Rendering follows the server's column type: bytea arrives as `\x` hex text, a `"char"` column (`relkind`, `contype`, `prokind`, ...) as its character (hex when the byte is not valid UTF-8), and a `"char"` inside an anonymous `ROW(...)` as hex because the row description says only `record`. An array of a domain over `"char"` also reads as hex, because that array has its own type. |
+| `execute_read_query` | execute | Run a single read-only statement (`SELECT`/`WITH`/…) inside a read-only transaction. Optional `params` (**real bind parameters** via `$1`/`$2` — no quoting pitfalls), `timeout_ms` and `max_value_chars` (cut long string values). Rendering follows the server's column type: bytea arrives as `\x` hex text, a `"char"` column (`relkind`, `contype`, `prokind`, ...) as its character (hex when the byte is not valid UTF-8), and a `"char"` inside an anonymous `ROW(...)` as hex because the row description says only `record`. An array of a domain over `"char"` also reads as hex, because that array has its own type. |
 | `execute_write_query` | execute | Run a mutation — gated by the safety model above. **Defaults to `dry_run=true`**: execute in a transaction, report would-be `rows_affected` or the `RETURNING` rows (their values are rolled back, and generated ids differ on commit; rendering follows the server's column type: bytea arrives as `\x` hex text, a `"char"` column as its character, hex when the byte is not valid UTF-8 or the `"char"` sits inside an anonymous `ROW(...)`, whose row description says only `record`, or an array of a domain over `"char"`, which has its own type), always ROLL BACK — show the user real impact *before* consenting to the real write. Committing (`dry_run=false`) requires a prior preview of the identical statement, which expires after 10 minutes and is consumed by the commit attempt (a *failed* commit consumes it too, so retrying needs a fresh preview); pass `skip_dry_run=true` only when the user explicitly asks to skip the preview. Also takes `params`/`timeout_ms`. |
 | `explain_query` | execute | `EXPLAIN` (optionally `ANALYZE`) a validated read-only query — confirm index usage without any write access. Takes the same `params` (`$1`/`$2` bind parameters) as `execute_read_query`, so you explain the query you will actually run rather than a literal-substituted rewrite of it. |
 | `cancel_query` | execute | Cancel the statement in a given backend `pid` (native `pg_cancel_backend`); the session survives. Find pids via `show_activity`. |
 | `open_query_cursor` | cursor | Open a server-side cursor over a read-only query for **large result sets**; returns a `cursor_id`. Max 5 open; 15-min idle auto-reap. |
-| `fetch_rows` | cursor | Fetch the next N rows from an open cursor; auto-closes when drained or when the read fails. A call made while another is running on the same cursor is refused and changes nothing. Values render as on `execute_read_query`: bytea as `\x` hex text, a `"char"` column as its character. |
+| `fetch_rows` | cursor | Fetch the next N rows from an open cursor; auto-closes when drained or when the read fails. A call made while another is running on the same cursor is refused and changes nothing. Optional `max_value_chars` cuts long string values, as on `execute_read_query`. Values render as on `execute_read_query`: bytea as `\x` hex text, a `"char"` column as its character. |
 | `close_cursor` | cursor | Close a cursor and release its connection (idempotent). |
 | `diff_schemas` | insight | Structural schema diff between two configured databases (tables, columns, types, defaults, PK/FK) — verify a migrated copy matches its source. |
 | `check_sequences` | insight | Find sequences **behind** their column's max value (the silent post-migration breakage); fix with `setval()`. Lists only the problem sequences by default, with `total_sequences` saying how many were checked and `skipped` listing the ones it could not probe; `behind_count: 0` means all clear only when `skipped_count` is 0. Pass `behind_only=false` for the full census. |

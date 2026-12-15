@@ -44,6 +44,7 @@ from .tool_params import (
     WRITE,
     CursorId,
     DatabaseName,
+    MaxValueChars,
     OutputDir,
     ReadSql,
     RowLimit,
@@ -147,6 +148,13 @@ def _with_meta(
         "elapsed_ms": int((time.monotonic() - started) * 1000),
     }
     return {"meta": meta, **body}
+
+
+def _values_cut_into_meta(answer: dict) -> dict:
+    """Move ``values_cut``, which a handler sets when a value cap was given, into ``meta``."""
+    if "values_cut" in answer:
+        answer["meta"]["values_cut"] = answer.pop("values_cut")
+    return answer
 
 
 class GuardedFastMCP(FastMCP):
@@ -559,6 +567,7 @@ def build_server(config_path: Path | str | None = None) -> GuardedFastMCP:
         sql: ReadSql,
         params: SqlParams = None,
         timeout_ms: TimeoutMs = None,
+        max_value_chars: MaxValueChars = None,
     ) -> dict:
         """Run a read-only SELECT query (enforced as a read-only transaction).
 
@@ -576,7 +585,12 @@ def build_server(config_path: Path | str | None = None) -> GuardedFastMCP:
 
         Returns `meta`, `columns` and `rows`. There is no row cap: every row comes back in
         one answer, so for a large result use open_query_cursor and fetch_rows instead.
-        A `SELECT` with no columns answers one empty object per row.
+        A `SELECT` with no columns answers one empty object per row. For wide text or JSON
+        columns you only need the start of, pass max_value_chars.
+
+        A statement Postgres rejects at a known place answers its error followed by the
+        statement line with a caret under that place. An unknown column also lists the
+        columns of the table it was looked for in.
 
         Result shape: `columns` lists every column the statement returned, but each row
         is keyed by name, so a repeated name (`SELECT 1 AS a, 2 AS a`) keeps only its last
@@ -588,9 +602,13 @@ def build_server(config_path: Path | str | None = None) -> GuardedFastMCP:
         type.
         """
         started = time.monotonic()
-        result = await handlers.execute_read_query(database, sql, params, timeout_ms)
-        return _with_meta(
-            "execute_read_query", database, started, result, count_key="rows", truncated=False
+        result = await handlers.execute_read_query(
+            database, sql, params, timeout_ms, max_value_chars
+        )
+        return _values_cut_into_meta(
+            _with_meta(
+                "execute_read_query", database, started, result, count_key="rows", truncated=False
+            )
         )
 
     @app.tool(annotations=WRITE)
@@ -786,6 +804,7 @@ def build_server(config_path: Path | str | None = None) -> GuardedFastMCP:
         n: Annotated[
             int, Field(description="How many rows to fetch in this batch (default 100).")
         ] = 100,
+        max_value_chars: MaxValueChars = None,
     ) -> dict:
         """Fetch the next N rows from an open cursor (see open_query_cursor).
 
@@ -801,8 +820,10 @@ def build_server(config_path: Path | str | None = None) -> GuardedFastMCP:
         `\\x` hex text).
         """
         started = time.monotonic()
-        batch = await handlers.fetch_rows(cursor_id, n)
-        return _with_meta("fetch_rows", None, started, batch, count_key="rows")
+        batch = await handlers.fetch_rows(cursor_id, n, max_value_chars)
+        return _values_cut_into_meta(
+            _with_meta("fetch_rows", None, started, batch, count_key="rows")
+        )
 
     @app.tool(annotations=LOCAL_STATE)
     async def close_cursor(

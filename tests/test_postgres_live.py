@@ -263,3 +263,108 @@ async def test_list_tables_pattern_is_a_case_insensitive_containment_match(conn_
 async def test_list_tables_limit_keeps_the_first_rows_in_order(conn_and_listing):
     conn, tag, expected = conn_and_listing
     assert await PostgresDialect().list_tables(conn, pattern=tag, limit=2) == expected[:2]
+
+
+# ---- a failed statement, described from what a real server reports -------------
+
+
+@pytest.fixture
+async def read_only_conn_and_schema():
+    """Yield a read-only dialect connection and a schema holding one companies table."""
+    dsn = os.environ["DB_CONN_MCP_TEST_DSN"]
+    setup = await asyncpg.connect(dsn)
+    schema = f"errors_{uuid.uuid4().hex}"
+    conn = None
+    try:
+        await setup.execute(f"CREATE SCHEMA {schema}")
+        await setup.execute(
+            f"CREATE TABLE {schema}.companies"
+            ' (id integer, name text, founded varchar, "Odd One" text)'
+        )
+        conn = await PostgresDialect().connect(dsn, read_only=True)
+        yield conn, schema
+    finally:
+        if conn is not None:
+            await conn.close()
+        await setup.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+        await setup.close()
+
+
+async def _failure(conn, sql):
+    """Run ``sql`` through the dialect and return ``(error, what the dialect adds)``."""
+    dialect = PostgresDialect()
+    with pytest.raises(asyncpg.PostgresError) as raised:
+        await dialect.execute(conn, sql)
+    return raised.value, await dialect.describe_query_error(conn, sql, raised.value)
+
+
+async def test_live_unknown_column_lists_the_columns_of_the_aliased_table(
+    read_only_conn_and_schema,
+):
+    """The server gives no hint of its own for a name this far from any column, and the
+    lookup has to run on the connection the statement just failed on."""
+    conn, schema = read_only_conn_and_schema
+    sql = f"SELECT c.id,\n       c.title\nFROM {schema}.companies AS c"
+
+    error, described = await _failure(conn, sql)
+
+    assert str(error) == "column c.title does not exist"
+    assert described == (
+        "LINE 2:        c.title\n"
+        "               ^\n"
+        f"HINT:  Columns of {schema}.companies: id, name, founded."
+    )
+
+
+async def test_live_unknown_column_hint_is_for_the_table_the_statement_reads(
+    read_only_conn_and_schema,
+):
+    """Two schemas can hold a table of the same name; the hint must list the columns of
+    the one the search path picks, and must not mix in the other's."""
+    conn, schema = read_only_conn_and_schema
+    other = f"{schema}_other"
+    setup = await asyncpg.connect(os.environ["DB_CONN_MCP_TEST_DSN"])
+    try:
+        await setup.execute(f"CREATE SCHEMA {other}")
+        await setup.execute(f"CREATE TABLE {other}.companies (elsewhere integer)")
+        await conn.execute(f"SET search_path TO {schema}, {other}")
+
+        _, described = await _failure(conn, "SELECT title FROM Companies")
+
+        assert described.split("\n")[2:] == ["HINT:  Columns of Companies: id, name, founded."]
+    finally:
+        await setup.execute(f"DROP SCHEMA IF EXISTS {other} CASCADE")
+        await setup.close()
+
+
+async def test_live_unknown_column_hint_reads_a_quoted_table_name(read_only_conn_and_schema):
+    conn, schema = read_only_conn_and_schema
+    setup = await asyncpg.connect(os.environ["DB_CONN_MCP_TEST_DSN"])
+    try:
+        await setup.execute(f'CREATE TABLE {schema}."Mixed Case" (only_one integer)')
+        sql = f'SELECT m.title FROM {schema}."Mixed Case" m'
+
+        _, described = await _failure(conn, sql)
+
+        assert described.split("\n")[2:] == [f'HINT:  Columns of {schema}."Mixed Case": only_one.']
+    finally:
+        await setup.close()
+
+
+async def test_live_type_mismatch_points_at_the_operator(read_only_conn_and_schema):
+    conn, schema = read_only_conn_and_schema
+    sql = f"SELECT id FROM {schema}.companies c WHERE c.id > 1 AND c.founded <> current_date"
+
+    error, described = await _failure(conn, sql)
+
+    assert error.sqlstate == "42883"
+    line, caret = described.split("\n")
+    assert line.startswith("LINE 1: ")
+    assert line[caret.index("^") :] == "<> current_date"
+
+
+async def test_live_error_without_a_position_gets_nothing_added(read_only_conn_and_schema):
+    conn, _ = read_only_conn_and_schema
+    error, described = await _failure(conn, "SELECT 1/0")
+    assert error.sqlstate == "22012"
+    assert described == ""

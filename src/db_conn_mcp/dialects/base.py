@@ -125,6 +125,16 @@ class Dialect(ABC):
         when exceeded.
         """
 
+    async def describe_query_error(self, conn: Any, sql: str, error: Exception) -> str:
+        """Return lines to add to a failed statement's message, or ``""`` for none.
+
+        Called on the connection the statement failed on, before it is closed. A dialect
+        that can say more than the driver's message (where in ``sql`` the error is, which
+        columns the table does have) overrides this. It must not raise: the caller is
+        already reporting ``error``.
+        """
+        return ""
+
     @abstractmethod
     async def execute_dry_run(
         self,

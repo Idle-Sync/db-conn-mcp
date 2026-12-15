@@ -67,6 +67,17 @@ TimeoutMs = Annotated[
     ),
 ]
 
+MaxValueChars = Annotated[
+    int | None,
+    Field(
+        description=(
+            "Cut every string value longer than this many characters (a positive "
+            "integer) and end it with `…[+<n> chars]`; `meta.values_cut` then counts the "
+            "cells that were cut. Omit to return every value whole."
+        )
+    ),
+]
+
 CursorId = Annotated[
     str,
     Field(
