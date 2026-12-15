@@ -18,7 +18,10 @@ The obvious attack on that scheme is *delimiter injection*: a row value that
 itself contains the closing marker, so the hostile text appears to sit **outside**
 the guard and speak with the server's authority. :func:`wrap` therefore defangs
 any marker found in the payload first (see :func:`defang_markers`) — visibly, so
-the user can still see that the data contained one.
+the user can still see that the data contained one. A near-copy of a marker
+(different case or spacing, fullwidth characters, invisible characters inside it)
+is defanged the same way, and raw Unicode line separators are written as their
+JSON escapes so no text inside a value stands on a line of its own.
 
 An **error** result (``isError``) is not fenced: the SDK turns the raised exception
 into content *outside* this seam, so the guard never sees it. That text is generated
@@ -41,6 +44,8 @@ making the closing delimiter unguessable rather than merely defanged — deliber
 not done here, so the output stays deterministic and diffable.
 """
 
+import re
+import unicodedata
 from collections.abc import Sequence
 
 from mcp.types import ContentBlock, TextContent
@@ -81,34 +86,80 @@ UNTRUSTED_DATA_POLICY = (
 _DEFANG_PREFIX = "[NEUTRALIZED MARKER: "
 _DEFANG_SUFFIX = "]"
 
+#: Raw line breaks JSON leaves unescaped. Written as their JSON escapes, the payload
+#: parses to the same value and no reader starts a new line in the middle of one.
+_LINE_SEPARATOR_ESCAPES = {
+    "\u2028": "\\u2028",
+    "\u2029": "\\u2029",
+    "\u0085": "\\u0085",
+}
+
+
+def _folded(text: str) -> tuple[str, list[int]]:
+    """Fold ``text`` to the form markers are matched on.
+
+    Each character is compatibility-normalized (NFKC) and case-folded on its own;
+    whitespace and invisible format characters (Unicode category Cf) are dropped. One
+    character at a time, because normalizing the whole text would join a marker's last
+    bracket to a combining mark placed after it. Returns the folded text and, for each
+    of its characters, the index in ``text`` of the character it came from.
+    """
+    folded: list[str] = []
+    sources: list[int] = []
+    for index, original in enumerate(text):
+        for char in unicodedata.normalize("NFKC", original).casefold():
+            if char.isspace() or unicodedata.category(char) == "Cf":
+                continue
+            folded.append(char)
+            sources.append(index)
+    return "".join(folded), sources
+
 
 def _defanged(marker: str) -> str:
-    """Render ``marker`` so it is still readable but can no longer match itself.
+    """Name ``marker`` without its angle brackets, so the result matches no marker."""
+    name = marker.removeprefix("<<<").removesuffix(">>>")
+    return f"{_DEFANG_PREFIX}{name}{_DEFANG_SUFFIX}"
 
-    The angle-bracket runs are spaced out, so the result contains neither ``<<<``
-    nor ``>>>`` and cannot re-form either guard marker.
-    """
-    spaced = marker.replace("<<<", "< < <").replace(">>>", "> > >")
-    return f"{_DEFANG_PREFIX}{spaced}{_DEFANG_SUFFIX}"
+
+#: The replacement for each marker, keyed by the marker's folded form.
+_DEFANGED_BY_FOLDED_MARKER = {
+    _folded(marker)[0]: _defanged(marker) for marker in (GUARD_OPEN, GUARD_CLOSE)
+}
+
+_FOLDED_MARKER = re.compile("|".join(map(re.escape, _DEFANGED_BY_FOLDED_MARKER)))
 
 
 def defang_markers(payload: str) -> str:
     """Neutralize any guard marker inside ``payload`` (delimiter-injection defence).
 
     A row value containing :data:`GUARD_CLOSE` would otherwise close the guard early
-    and make the rest of that value look like trusted, server-authored text. The
-    marker is replaced rather than deleted so the user can still see it was there.
+    and make the rest of that value look like trusted, server-authored text. A near-copy
+    reads the same to a model, so a marker is found on the folded payload (see
+    :func:`_folded`): different case, different spacing, fullwidth characters and
+    invisible characters inside it all count. Only the marker's own characters are
+    rewritten; the rest of the payload is returned as it came. The marker is replaced
+    rather than deleted so the user can still see it was there.
     """
-    for marker in (GUARD_OPEN, GUARD_CLOSE):
-        payload = payload.replace(marker, _defanged(marker))
-    return payload
+    folded, sources = _folded(payload)
+    pieces: list[str] = []
+    copied_up_to = 0
+    for match in _FOLDED_MARKER.finditer(folded):
+        pieces.append(payload[copied_up_to : sources[match.start()]])
+        pieces.append(_DEFANGED_BY_FOLDED_MARKER[match.group()])
+        copied_up_to = sources[match.end() - 1] + 1
+    pieces.append(payload[copied_up_to:])
+    return "".join(pieces)
 
 
 def wrap(payload: str) -> str:
     """Return ``payload`` fenced between the guard markers, with its own markers defanged.
 
-    Deterministic: the same payload always produces the same guarded string.
+    Raw Unicode line separators are escaped first, so no text inside a value can stand on
+    a line of its own. Deterministic: the same payload always produces the same guarded
+    string.
     """
+    for separator, escape in _LINE_SEPARATOR_ESCAPES.items():
+        payload = payload.replace(separator, escape)
     return f"{GUARD_NOTICE}\n{GUARD_OPEN}\n{defang_markers(payload)}\n{GUARD_CLOSE}"
 
 

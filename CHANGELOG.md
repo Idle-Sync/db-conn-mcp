@@ -11,7 +11,24 @@ the time of that release.
 
 ## [Unreleased]
 
-Nothing yet.
+### Breaking / Behaviour changes
+
+- A marker neutralized inside a result now reads
+  `[NEUTRALIZED MARKER: UNTRUSTED DATABASE DATA END]` (or `... START]`). It was
+  `[NEUTRALIZED MARKER: < < <UNTRUSTED DATABASE DATA END> > >]`. If you match on the
+  spaced-out brackets, match on the `[NEUTRALIZED MARKER: ` prefix.
+- A value that holds a raw U+2028, U+2029 or U+0085 now carries it as its JSON escape
+  (`\u2028`, `\u2029`, `\u0085`) in the fenced text. Parsed as JSON, the payload gives
+  the same value as before.
+
+### Security
+
+- The fence now neutralizes near-copies of its markers, not only exact ones: a marker in
+  different case, with different spacing, written in fullwidth characters, or split by
+  zero-width characters is rewritten as `[NEUTRALIZED MARKER: ...]`. Before, a row value
+  could carry such a copy and read as the end of the fenced data to a model.
+- Raw Unicode line separators (U+2028, U+2029, U+0085) in a value are escaped, so text
+  after one can no longer appear on a line of its own inside the fence.
 
 ## [0.8.2] — 2026-11-12
 
