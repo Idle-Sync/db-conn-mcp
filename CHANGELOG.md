@@ -11,6 +11,10 @@ the time of that release.
 
 ## [Unreleased]
 
+Nothing yet.
+
+## [0.8.3] — 2026-12-15
+
 ### Breaking / Behaviour changes
 
 - A marker neutralized inside a result now reads
@@ -959,7 +963,8 @@ agents.
 - Setup and management CLI — `setup`, `status`, `add`, `clients`, `check`, `remove`, `yolo` —
   with auto-injection into 8 MCP clients.
 
-[Unreleased]: https://github.com/Idle-Sync/db-conn-mcp/compare/v0.8.2...HEAD
+[Unreleased]: https://github.com/Idle-Sync/db-conn-mcp/compare/v0.8.3...HEAD
+[0.8.3]: https://github.com/Idle-Sync/db-conn-mcp/compare/v0.8.2...v0.8.3
 [0.8.2]: https://github.com/Idle-Sync/db-conn-mcp/compare/v0.8.1...v0.8.2
 [0.8.1]: https://github.com/Idle-Sync/db-conn-mcp/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/Idle-Sync/db-conn-mcp/compare/v0.7.1...v0.8.0
