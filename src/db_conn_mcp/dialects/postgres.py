@@ -14,6 +14,7 @@ interpolation (Rule 9).
 
 import asyncio
 import contextlib
+import difflib
 import os
 import re
 import shutil
@@ -711,6 +712,109 @@ def _timeout_seconds(timeout_ms: int | None) -> float | None:
     return ms / 1000.0
 
 
+#: How much of the statement's line is shown on each side of the error position.
+_EXCERPT_CHARS_EACH_SIDE = 60
+
+
+def _statement_excerpt(sql: str, position: int) -> str:
+    """Return the line of ``sql`` an error points at, with a caret under the spot.
+
+    The layout is psql's: ``LINE <n>: <text>`` and, on the next line, ``^`` under the
+    character at ``position`` (1-based, counted in characters, as Postgres reports it).
+    A long line is cut to the part around the position, with ``...`` where it was cut.
+    """
+    index = min(position - 1, len(sql))
+    line_start = sql.rfind("\n", 0, index) + 1
+    line_end = sql.find("\n", index)
+    if line_end == -1:
+        line_end = len(sql)
+    start = max(line_start, index - _EXCERPT_CHARS_EACH_SIDE)
+    end = min(line_end, index + _EXCERPT_CHARS_EACH_SIDE)
+    label = f"LINE {sql.count('\n', 0, index) + 1}: "
+    if start > line_start:
+        label += "..."
+    # A tab or carriage return would move the text away from the caret under it.
+    text = sql[start:end].replace("\t", " ").replace("\r", " ")
+    if end < line_end:
+        text += "..."
+    return f"{label}{text}\n{' ' * (len(label) + index - start)}^"
+
+
+_IDENTIFIER = r'(?:"[^"]+"|[A-Za-z_][A-Za-z0-9_$]*)'
+
+#: The keywords that can follow a table reference, so none is read as its alias.
+_WORD_AFTER_A_TABLE = (
+    r"(?:join|inner|left|right|full|cross|natural|on|using|where|group|having|window"
+    r"|order|limit|offset|fetch|for|union|intersect|except|tablesample)\b"
+)
+
+#: A table after FROM or JOIN, then its alias if any. Not a parser: a comma-separated
+#: FROM list or a subquery is not seen, and the statement then gets no column hint.
+_TABLE_REFERENCE = re.compile(
+    rf"\b(?:from|join)\s+({_IDENTIFIER}(?:\.{_IDENTIFIER})?)"
+    rf"(?:\s+(?:as\s+)?(?!{_WORD_AFTER_A_TABLE})({_IDENTIFIER}))?",
+    re.IGNORECASE,
+)
+
+_COLUMN_REFERENCE = re.compile(rf"(?:({_IDENTIFIER})\.)?({_IDENTIFIER})")
+
+#: A column name is shown in an error only when it is a plain identifier. Error text is
+#: outside the untrusted-data fence, and a quoted name can hold any sentence.
+_PLAIN_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
+
+#: A table with this many columns or fewer is listed whole in the hint.
+_LIST_ALL_COLUMNS_UP_TO = 12
+
+#: How many column names a hint gives for a wider table, and how many tables get a hint.
+_CLOSEST_COLUMNS = 5
+_TABLES_HINTED = 3
+
+# to_regclass resolves the table text as the failed statement did (quoting, case folding,
+# search_path) and answers NULL for a name that is no table, so no row comes back.
+_HINT_COLUMNS_SQL = """
+    SELECT attname AS name
+    FROM pg_attribute
+    WHERE attrelid = to_regclass($1) AND attnum > 0 AND NOT attisdropped
+    ORDER BY attnum
+"""
+
+_COLUMN_HINT_TIMEOUT_SECONDS = 5.0
+
+
+def _identifier_name(identifier: str) -> str:
+    """Return the name Postgres resolves ``identifier`` to: unquoted, or folded to lower case."""
+    if identifier.startswith('"'):
+        return identifier[1:-1]
+    return identifier.lower()
+
+
+def _tables_for_column(sql: str, position: int) -> tuple[str, list[str]]:
+    """Return the column name at ``position`` in ``sql`` and the tables it may belong to.
+
+    With a qualifier (``c.name``) that is the table named or aliased ``c``; without one,
+    every table after a FROM or JOIN. Tables come back as written in ``sql``.
+    """
+    reference = _COLUMN_REFERENCE.match(sql, position - 1)
+    if reference is None:
+        return "", []
+    qualifier, column = reference.groups()
+    tables: list[str] = []
+    for table, alias in _TABLE_REFERENCE.findall(sql):
+        names = {_identifier_name(alias or table.rpartition(".")[2])}
+        wanted = qualifier is None or _identifier_name(qualifier) in names
+        if wanted and table not in tables:
+            tables.append(table)
+    return _identifier_name(column), tables
+
+
+def _column_hint(table: str, missing: str, columns: list[str]) -> str:
+    """Return the hint line naming ``table``'s columns, the closest to ``missing`` first."""
+    if len(columns) <= _LIST_ALL_COLUMNS_UP_TO:
+        return f"HINT:  Columns of {table}: {', '.join(columns)}."
+    closest = difflib.get_close_matches(missing, columns, n=_CLOSEST_COLUMNS, cutoff=0.0)
+    return f'HINT:  Columns of {table} closest to "{missing}": {", ".join(closest)}.'
+
+
 class _PostgresCursor:
     """A server-side cursor that owns its connection and read-only transaction.
 
@@ -1047,6 +1151,36 @@ class PostgresDialect(Dialect):
         except TimeoutError:
             # Sanitized: the query was cancelled server-side by the driver.
             raise ValueError(f"Query exceeded timeout_ms={timeout_ms} and was cancelled.") from None
+
+    async def describe_query_error(self, conn: Any, sql: str, error: Exception) -> str:
+        """Show where in ``sql`` the error is and, for an unknown column, the table's columns."""
+        if not isinstance(error, asyncpg.PostgresError) or not error.position:
+            return ""
+        position = int(error.position)
+        lines = [_statement_excerpt(sql, position)]
+        if isinstance(error, asyncpg.UndefinedColumnError):
+            lines += await self._column_hints(conn, sql, position)
+        return "\n".join(lines)
+
+    async def _column_hints(self, conn: Any, sql: str, position: int) -> list[str]:
+        """Return one hint line per table the unknown column at ``position`` may belong to."""
+        missing, tables = _tables_for_column(sql, position)
+        hints: list[str] = []
+        for table in tables:
+            if len(hints) == _TABLES_HINTED:
+                break
+            try:
+                rows = await conn.fetch(
+                    _HINT_COLUMNS_SQL, table, timeout=_COLUMN_HINT_TIMEOUT_SECONDS
+                )
+            # The statement's own error is already being reported; a failed lookup
+            # only means that error goes out without this hint.
+            except (asyncpg.PostgresError, asyncpg.InterfaceError, OSError, TimeoutError):
+                return hints
+            columns = [r["name"] for r in rows if _PLAIN_IDENTIFIER.fullmatch(r["name"])]
+            if columns:
+                hints.append(_column_hint(table, missing, columns))
+        return hints
 
     async def execute_dry_run(
         self,

@@ -20,6 +20,21 @@ the time of that release.
 - A value that holds a raw U+2028, U+2029 or U+0085 now carries it as its JSON escape
   (`\u2028`, `\u2029`, `\u0085`) in the fenced text. Parsed as JSON, the payload gives
   the same value as before.
+- A statement `execute_read_query` sends that Postgres rejects at a known place now
+  answers a longer error: Postgres' message as before, then the statement line with a
+  caret under that place and, for an unknown column, a `HINT:` line listing the table's
+  columns. If you match on the whole error text, match on how it starts.
+
+### Added
+
+- `max_value_chars` on `execute_read_query` and `fetch_rows`: every string value longer
+  than that many characters is cut and ends with `…[+<n> chars]`, and `meta.values_cut`
+  counts the cells that were cut. Without it, values come back whole, as before.
+- `execute_read_query` shows where a rejected statement is wrong: the statement line with
+  a caret under the position Postgres reports, laid out as `psql` does.
+- An unknown column in `execute_read_query` lists the columns the table does have: all of
+  them for a table of 12 columns or fewer, otherwise the five closest to the name in the
+  statement. Only column names that are plain identifiers are listed.
 
 ### Security
 

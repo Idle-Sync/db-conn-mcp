@@ -131,6 +131,43 @@ def _diff_schemas(schema_a: dict, schema_b: dict) -> dict:
     }
 
 
+def _cut_long_strings(value: Any, max_chars: int) -> Any:
+    """Return ``value`` with every string over ``max_chars`` cut to that length.
+
+    A cut string ends with how much is missing, as ``…[+<n> chars]``. Lists are walked,
+    so the strings inside an array column are cut one by one.
+    """
+    if isinstance(value, str) and len(value) > max_chars:
+        return f"{value[:max_chars]}…[+{len(value) - max_chars} chars]"
+    if isinstance(value, list):
+        return [_cut_long_strings(item, max_chars) for item in value]
+    return value
+
+
+def _cap_row_values(rows: list[dict], max_value_chars: int | None) -> dict:
+    """Return ``{rows}``, or ``{rows, values_cut}`` with long values cut when a cap is given.
+
+    ``values_cut`` counts the cells that were changed.
+    """
+    if max_value_chars is None:
+        return {"rows": rows}
+    values_cut = 0
+    capped_rows = []
+    for row in rows:
+        capped = {
+            column: _cut_long_strings(value, max_value_chars) for column, value in row.items()
+        }
+        values_cut += sum(capped[column] != row[column] for column in row)
+        capped_rows.append(capped)
+    return {"rows": capped_rows, "values_cut": values_cut}
+
+
+def _check_max_value_chars(max_value_chars: int | None) -> None:
+    """Raise ``ValueError`` unless ``max_value_chars`` is unset or at least 1."""
+    if max_value_chars is not None and max_value_chars < 1:
+        raise ValueError("max_value_chars must be a positive number of characters.")
+
+
 class ConnectionFailedError(Exception):
     """A sanitized connection failure. Carries the diagnostic; message is agent-safe."""
 
@@ -453,6 +490,7 @@ class Handlers:
         sql: str,
         params: list[Any] | None = None,
         timeout_ms: int | None = None,
+        max_value_chars: int | None = None,
     ) -> dict:
         """Run a single read-only statement inside a native read-only transaction.
 
@@ -461,19 +499,29 @@ class Handlers:
         is rejected without touching the database. ``params`` bind via the driver
         (Postgres ``$1``/``$2``); ``timeout_ms`` cancels an overrunning query.
         The answer is always ``{columns, rows}``: a result with no columns
-        (``SELECT FROM t``) gives one empty object per row.
+        (``SELECT FROM t``) gives one empty object per row. With ``max_value_chars``,
+        longer string values are cut and the answer also carries ``values_cut``.
+
+        A failed statement raises the driver's error, or a ``ValueError`` holding its
+        message plus what the dialect can add about the failure.
         """
+        _check_max_value_chars(max_value_chars)
         conn = config.get(self._load(), database)
         dialect_for(conn.dsn).validate_read_only(sql)  # raises ValueError if not read-only
         dialect, db = await self._connect(conn, read_only=True)
         try:
             result = await dialect.execute(db, sql, params, timeout_ms)
+        except Exception as error:
+            described = await dialect.describe_query_error(db, sql, error)
+            if not described:
+                raise
+            raise ValueError(f"{error}\n{described}") from error
         finally:
             await db.close()
         # The dialect answers a result without columns in the write shape.
         if "rows_affected" in result:
             return {"columns": [], "rows": [{} for _ in range(result["rows_affected"])]}
-        return result
+        return {**result, **_cap_row_values(result["rows"], max_value_chars)}
 
     @staticmethod
     def _grant_key(session_token: str, database: str, sql: str, params: list[Any] | None) -> str:
@@ -635,15 +683,19 @@ class Handlers:
         }
         return {"cursor_id": cursor_id, "database": database}
 
-    async def fetch_rows(self, cursor_id: str, n: int = 100) -> dict:
+    async def fetch_rows(
+        self, cursor_id: str, n: int = 100, max_value_chars: int | None = None
+    ) -> dict:
         """Fetch the next ``n`` rows from an open cursor.
 
-        Returns ``{rows, row_count, exhausted, cursor_closed}``; the cursor is
+        Returns ``{rows, row_count, exhausted, cursor_closed}``, plus ``values_cut`` when
+        ``max_value_chars`` is given and longer string values are cut; the cursor is
         closed automatically once exhausted, and also when the read fails (the
         error is re-raised and the ``cursor_id`` is no longer valid). A call made
         while another fetch is running on the cursor is refused with ``ValueError``
         and changes nothing.
         """
+        _check_max_value_chars(max_value_chars)
         for state in self._reap_idle_cursors():
             await self._close_cursor_state(state)
         state = self._cursors.get(cursor_id)
@@ -675,7 +727,7 @@ class Handlers:
             del self._cursors[cursor_id]
             await self._close_cursor_state(state)
         return {
-            "rows": rows,
+            **_cap_row_values(rows, max_value_chars),
             "row_count": len(rows),
             "exhausted": exhausted,
             "cursor_closed": exhausted,
